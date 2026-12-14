@@ -69,6 +69,7 @@ type Chromium struct {
 	permissionRequested              *iCoreWebView2PermissionRequestedEventHandler
 	webResourceRequested             *iCoreWebView2WebResourceRequestedEventHandler
 	acceleratorKeyPressed            *ICoreWebView2AcceleratorKeyPressedEventHandler
+	moveFocusRequested               *ICoreWebView2MoveFocusRequestedEventHandler
 	cursorChanged                    *iCoreWebView2CursorChangedEventHandler
 	navigationStarting               *ICoreWebView2NavigationStartingEventHandler
 	navigationCompleted              *ICoreWebView2NavigationCompletedEventHandler
@@ -99,7 +100,11 @@ type Chromium struct {
 	ProcessFailedCallback                    func(sender *ICoreWebView2, args *ICoreWebView2ProcessFailedEventArgs)
 	ContainsFullScreenElementChangedCallback func(sender *ICoreWebView2, args *ICoreWebView2ContainsFullScreenElementChangedEventArgs)
 	AcceleratorKeyCallback                   func(uint) bool
-	CursorChangedCallback                    func(cursor HCURSOR, systemCursorID uint32)
+	// MoveFocusRequestedCallback is called when the user tabs (or shift+tabs)
+	// out of the WebView. Return true to take over focus handling (the
+	// WebView will not wrap focus back to its own first/last element).
+	MoveFocusRequestedCallback func(reason COREWEBVIEW2_MOVE_FOCUS_REASON) bool
+	CursorChangedCallback      func(cursor HCURSOR, systemCursorID uint32)
 
 	// Error handling
 	globalErrorCallback func(error)
@@ -131,6 +136,7 @@ func NewChromium() *Chromium {
 	e.permissionRequested = newICoreWebView2PermissionRequestedEventHandler(e)
 	e.webResourceRequested = newICoreWebView2WebResourceRequestedEventHandler(e)
 	e.acceleratorKeyPressed = newICoreWebView2AcceleratorKeyPressedEventHandler(e)
+	e.moveFocusRequested = newICoreWebView2MoveFocusRequestedEventHandler(e)
 	e.cursorChanged = newICoreWebView2CursorChangedEventHandler(e)
 	e.navigationStarting = newICoreWebView2NavigationStartingEventHandler(e)
 	e.navigationCompleted = newICoreWebView2NavigationCompletedEventHandler(e)
@@ -160,6 +166,40 @@ func NewChromium() *Chromium {
 func (e *Chromium) ShuttingDown() {
 	e.shuttingDown = true
 	atomic.StoreUintptr(&e.inited, 0)
+	// WebView2 may keep this instance's handlers, and therefore the instance,
+	// alive until it releases them. Drop the host callbacks so that retention
+	// does not extend to the window that owned it.
+	e.MessageCallback = nil
+	e.MessageWithAdditionalObjectsCallback = nil
+	e.WebResourceRequestedCallback = nil
+	e.NavigationStartingCallback = nil
+	e.NavigationCompletedCallback = nil
+	e.ProcessFailedCallback = nil
+	e.ContainsFullScreenElementChangedCallback = nil
+	e.AcceleratorKeyCallback = nil
+	e.MoveFocusRequestedCallback = nil
+	e.CursorChangedCallback = nil
+	e.globalErrorCallback = globalErrorHandler
+}
+
+// Close abandons this instance and releases its controller and environment.
+// It is safe after partial initialization and may be called more than once.
+func (e *Chromium) Close() {
+	e.ShuttingDown()
+	e.ReleaseCompositionResources()
+	if e.controller != nil {
+		_ = e.controller.Close()
+		e.controller.Release()
+		e.controller = nil
+	}
+	if e.webview != nil {
+		e.webview.Release()
+		e.webview = nil
+	}
+	if e.environment != nil {
+		e.environment.Release()
+		e.environment = nil
+	}
 }
 
 func (e *Chromium) errorCallback(err error) {
@@ -193,21 +233,7 @@ func (e *Chromium) Embed(hwnd uintptr) bool {
 func (e *Chromium) EmbedWithError(hwnd uintptr) (err error) {
 	defer func() {
 		if err != nil {
-			e.ShuttingDown()
-			e.ReleaseCompositionResources()
-			if e.controller != nil {
-				_ = e.controller.Close()
-				e.controller.Release()
-				e.controller = nil
-			}
-			if e.webview != nil {
-				e.webview.Release()
-				e.webview = nil
-			}
-			if e.environment != nil {
-				e.environment.Release()
-				e.environment = nil
-			}
+			e.Close()
 		}
 	}()
 	e.hwnd = hwnd
@@ -365,6 +391,9 @@ func (e *Chromium) Resize() {
 }
 
 func (e *Chromium) Navigate(url string) {
+	if e.webview == nil || e.shuttingDown {
+		return
+	}
 	err := e.webview.Navigate(url)
 	if err != nil {
 		// A failed navigation is recoverable (the previous content stays
@@ -374,6 +403,9 @@ func (e *Chromium) Navigate(url string) {
 }
 
 func (e *Chromium) NavigateToString(content string) {
+	if e.webview == nil || e.shuttingDown {
+		return
+	}
 	err := e.webview.NavigateToString(content)
 	if err != nil {
 		log.Printf("[WebView2] NavigateToString failed: %v", err)
@@ -381,6 +413,9 @@ func (e *Chromium) NavigateToString(content string) {
 }
 
 func (e *Chromium) Init(script string) {
+	if e.webview == nil || e.shuttingDown {
+		return
+	}
 	err := e.webview.AddScriptToExecuteOnDocumentCreated(script, nil)
 	if err != nil {
 		log.Printf("[WebView2] Init script registration failed: %v", err)
@@ -405,23 +440,26 @@ func (e *Chromium) Eval(script string) {
 }
 
 func (e *Chromium) Show() error {
+	if e.controller == nil || e.shuttingDown {
+		return nil
+	}
 	return e.controller.PutIsVisible(true)
 }
 
 func (e *Chromium) Hide() error {
+	if e.controller == nil || e.shuttingDown {
+		return nil
+	}
 	return e.controller.PutIsVisible(false)
 }
 
+// Handler queries are not expected; count them so tests notice a native
+// reference that bypasses AddRef.
+var handlerQueryInterfaces atomic.Uint64
+
 func (e *Chromium) QueryInterface(_, _ uintptr) uintptr {
+	handlerQueryInterfaces.Add(1)
 	return 0
-}
-
-func (e *Chromium) AddRef() uintptr {
-	return 1
-}
-
-func (e *Chromium) Release() uintptr {
-	return 1
 }
 
 func (e *Chromium) EnvironmentCompleted(res uintptr, env *ICoreWebView2Environment) uintptr {
@@ -655,6 +693,12 @@ func (e *Chromium) initializeController(controller *ICoreWebView2Controller) uin
 	if err != nil {
 		return e.initializationFailed(err)
 	}
+	// Without this handler WebView2 wraps Tab focus around inside the page,
+	// so keyboard focus can never leave the WebView (wailsapp/wails#3783).
+	err = e.controller.AddMoveFocusRequested(e.moveFocusRequested, &token)
+	if err != nil {
+		return e.initializationFailed(err)
+	}
 	if e.compositionController != nil {
 		err = e.compositionController.AddCursorChanged(e.cursorChanged, &token)
 		if err != nil {
@@ -679,15 +723,18 @@ func (e *Chromium) CursorChanged(sender *ICoreWebView2CompositionController, _ *
 		return 0
 	}
 
+	// A cursor that cannot be read leaves the previous cursor showing until
+	// the next change; that is recoverable, killing the process
+	// (errorCallback) is not (wailsapp/wails#5580).
 	cursor, err := sender.GetCursor()
 	if err != nil {
-		e.errorCallback(err)
+		log.Printf("[WebView2] CursorChanged failed to get cursor: %v", err)
 		return 0
 	}
 
 	systemCursorID, err := sender.GetSystemCursorId()
 	if err != nil {
-		e.errorCallback(err)
+		log.Printf("[WebView2] CursorChanged failed to get system cursor id: %v", err)
 		return 0
 	}
 
@@ -736,8 +783,28 @@ func (e *Chromium) SetPermission(kind CoreWebView2PermissionKind, state CoreWebV
 }
 
 func (e *Chromium) SetBackgroundColour(R, G, B, A uint8) {
+	if e.shuttingDown {
+		return
+	}
+	if err := e.SetBackgroundColourWithError(R, G, B, A); err != nil {
+		// The window keeps its previous background colour; that is
+		// recoverable, killing the process is not (wailsapp/wails#5580).
+		// Setup uses SetBackgroundColourWithError to see the error.
+		log.Printf("[WebView2] SetBackgroundColour failed: %v", err)
+	}
+}
+
+// SetBackgroundColourWithError applies the colour without terminating the app.
+func (e *Chromium) SetBackgroundColourWithError(R, G, B, A uint8) error {
 	controller := e.GetController()
+	if controller == nil {
+		return errors.New("webview2 controller is not initialized")
+	}
 	controller2 := controller.GetICoreWebView2Controller2()
+	if controller2 == nil {
+		return UnsupportedCapabilityError
+	}
+	defer controller2.vtbl.Release.Call(uintptr(unsafe.Pointer(controller2)))
 
 	backgroundCol := COREWEBVIEW2_COLOR{
 		A: A,
@@ -751,10 +818,7 @@ func (e *Chromium) SetBackgroundColour(R, G, B, A uint8) {
 		backgroundCol.A = 255
 	}
 
-	err := controller2.PutDefaultBackgroundColor(backgroundCol)
-	if err != nil {
-		e.errorCallback(err)
-	}
+	return controller2.PutDefaultBackgroundColor(backgroundCol)
 }
 
 func (e *Chromium) SetGlobalPermission(state CoreWebView2PermissionState) {
@@ -762,12 +826,19 @@ func (e *Chromium) SetGlobalPermission(state CoreWebView2PermissionState) {
 }
 
 func (e *Chromium) PermissionRequested(_ *ICoreWebView2, args *iCoreWebView2PermissionRequestedEventArgs) uintptr {
+	var result CoreWebView2PermissionState
 	kind, err := args.GetPermissionKind()
 	if err != nil {
-		e.errorCallback(err)
-	}
-	var result CoreWebView2PermissionState
-	if e.globalPermission != nil {
+		// A request whose kind cannot be read cannot match a per-kind rule,
+		// so it is denied unless a global permission applies; denying one
+		// request is recoverable, killing the process is not
+		// (wailsapp/wails#5580).
+		log.Printf("[WebView2] PermissionRequested failed to get permission kind: %v", err)
+		result = CoreWebView2PermissionStateDeny
+		if e.globalPermission != nil {
+			result = *e.globalPermission
+		}
+	} else if e.globalPermission != nil {
 		result = *e.globalPermission
 	} else {
 		var ok bool
@@ -778,7 +849,8 @@ func (e *Chromium) PermissionRequested(_ *ICoreWebView2, args *iCoreWebView2Perm
 	}
 	err = args.PutState(result)
 	if err != nil {
-		e.errorCallback(err)
+		// WebView2 then applies its default handling to this request.
+		log.Printf("[WebView2] PermissionRequested failed to set state: %v", err)
 	}
 	return 0
 }
@@ -804,10 +876,21 @@ func (e *Chromium) WebResourceRequested(sender *ICoreWebView2, args *ICoreWebVie
 }
 
 func (e *Chromium) AddWebResourceRequestedFilter(filter string, ctx COREWEBVIEW2_WEB_RESOURCE_CONTEXT) {
-	err := e.webview.AddWebResourceRequestedFilter(filter, ctx)
-	if err != nil {
-		e.errorCallback(err)
+	if err := e.AddWebResourceRequestedFilterWithError(filter, ctx); err != nil {
+		// Requests matching the filter fall back to WebView2's default
+		// handling; that is recoverable, killing the process is not
+		// (wailsapp/wails#5580). Setup uses
+		// AddWebResourceRequestedFilterWithError to see the error.
+		log.Printf("[WebView2] AddWebResourceRequestedFilter failed: %v", err)
 	}
+}
+
+// AddWebResourceRequestedFilterWithError reports setup errors to the caller.
+func (e *Chromium) AddWebResourceRequestedFilterWithError(filter string, ctx COREWEBVIEW2_WEB_RESOURCE_CONTEXT) error {
+	if e.webview == nil {
+		return errors.New("webview2 is not initialized")
+	}
+	return e.webview.AddWebResourceRequestedFilter(filter, ctx)
 }
 
 func (e *Chromium) Environment() *ICoreWebView2Environment {
@@ -829,7 +912,10 @@ func (e *Chromium) AcceleratorKeyPressed(sender *ICoreWebView2Controller, args *
 		if !status.WasKeyDown {
 			err := args.PutHandled(e.AcceleratorKeyCallback(virtualKey))
 			if err != nil {
-				e.errorCallback(err)
+				// The key then takes WebView2's default path; that is
+				// recoverable, killing the process on a keypress is not
+				// (wailsapp/wails#5580).
+				log.Printf("[WebView2] AcceleratorKeyPressed failed to set handled: %v", err)
 			}
 		} else {
 			return 0
@@ -837,12 +923,43 @@ func (e *Chromium) AcceleratorKeyPressed(sender *ICoreWebView2Controller, args *
 	}
 	err := args.PutHandled(false)
 	if err != nil {
-		e.errorCallback(err)
+		log.Printf("[WebView2] AcceleratorKeyPressed failed to set handled: %v", err)
 	}
 	return 0
 }
 
+// MoveFocusRequested is called when the user tabs out of the WebView. If
+// MoveFocusRequestedCallback reports the request as handled, WebView2's default
+// behaviour (wrapping focus inside the page) is suppressed.
+func (e *Chromium) MoveFocusRequested(sender *ICoreWebView2Controller, args *ICoreWebView2MoveFocusRequestedEventArgs) uintptr {
+	handled := false
+	if !e.shuttingDown && e.MoveFocusRequestedCallback != nil {
+		if reason, err := args.GetReason(); err == nil {
+			handled = e.MoveFocusRequestedCallback(reason)
+		}
+	}
+	if err := args.PutHandled(handled); err != nil {
+		log.Printf("[WebView2] MoveFocusRequested PutHandled failed: %v", err)
+	}
+	return 0
+}
+
+// MoveFocus moves focus into the WebView for the given reason. Use
+// COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT / _PREVIOUS to enter at the first / last
+// focusable element when tabbing in from the host window.
+func (e *Chromium) MoveFocus(reason COREWEBVIEW2_MOVE_FOCUS_REASON) {
+	if !e.IsReady() {
+		return
+	}
+	if err := e.controller.MoveFocus(reason); err != nil {
+		log.Printf("[WebView2] MoveFocus failed: %v", err)
+	}
+}
+
 func (e *Chromium) GetSettings() (*ICoreWebViewSettings, error) {
+	if e.webview == nil {
+		return nil, errors.New("webview2 is not initialized")
+	}
 	return e.webview.GetSettings()
 }
 
@@ -895,7 +1012,9 @@ func (e *Chromium) Bounds() *Rect {
 
 	rect, err := e.controller.GetBounds()
 	if err != nil {
-		e.errorCallback(err)
+		// nil already means "bounds unavailable" (see above); a failed read
+		// is recoverable, killing the process is not (wailsapp/wails#5580).
+		log.Printf("[WebView2] Bounds failed: %v", err)
 		return nil
 	}
 	return rect
@@ -932,6 +1051,9 @@ func (e *Chromium) Focus() {
 }
 
 func (e *Chromium) PutZoomFactor(zoomFactor float64) {
+	if e.controller == nil || e.shuttingDown {
+		return
+	}
 	err := e.controller.PutZoomFactor(zoomFactor)
 	if err != nil {
 		log.Printf("[WebView2] PutZoomFactor failed: %v", err)
@@ -939,6 +1061,9 @@ func (e *Chromium) PutZoomFactor(zoomFactor float64) {
 }
 
 func (e *Chromium) OpenDevToolsWindow() {
+	if e.webview == nil || e.shuttingDown {
+		return
+	}
 	err := e.webview.OpenDevToolsWindow()
 	if err != nil {
 		log.Printf("[WebView2] OpenDevToolsWindow failed: %v", err)
