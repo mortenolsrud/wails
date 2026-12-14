@@ -466,10 +466,18 @@ func stockMigrationVariables(rootTask, path string, variables map[string]*wakeas
 			name == "GOOS" && value.Static == `{{.GOOS | default OS}}` {
 			continue
 		}
+		// The build customization variables are stock only while they are the
+		// generated pass-through of an empty default; a project that sets one
+		// is not migrated automatically.
+		if legacyBuildCustomizationVariables[name] && value.Static == "{{."+name+` | default ""}}` {
+			continue
+		}
 		return false
 	}
 	return true
 }
+
+var legacyBuildCustomizationVariables = set("APP_TAGS", "APP_TAGS_LINUX", "APP_TAGS_DARWIN", "APP_TAGS_WINDOWS", "APP_TAGS_ANDROID", "APP_TAGS_IOS", "APP_TAGS_SERVER", "APP_LDFLAGS", "APP_CGO_ENABLED")
 
 // Stock selectors have a finite set of branches. Traverse all of them without
 // evaluating Taskfile expressions, and only after matching the entire stock task.

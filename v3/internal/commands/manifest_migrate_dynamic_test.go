@@ -147,6 +147,7 @@ func replaceMigrationTaskText(t *testing.T, path, before, after string) {
 func TestMigrationStockSelectorsRejectAlteredContext(t *testing.T) {
 	for _, test := range []struct{ name, file, before, after string }{
 		{"root vars", "Taskfile.yml", "tasks:\n", "vars:\n  EXTRA_TAGS: custom\ntasks:\n"},
+		{"root build customization", "Taskfile.yml", "tasks:\n", "vars:\n  APP_TAGS: custom\ntasks:\n"},
 		{"platform vars", "build/linux/Taskfile.yml", "  CROSS_IMAGE: wails-cross", "  CROSS_IMAGE: custom-image"},
 		{"common vars", "build/Taskfile.yml", "tasks:\n", "vars:\n  PACKAGE_MANAGER: custom-runner\ntasks:\n"},
 		{"include vars", "Taskfile.yml", "  linux: ./build/linux/Taskfile.yml", "  linux:\n    taskfile: ./build/linux/Taskfile.yml\n    vars:\n      CGO_ENABLED: 1"},
